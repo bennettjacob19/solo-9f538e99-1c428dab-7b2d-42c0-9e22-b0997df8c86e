@@ -30,6 +30,26 @@ CREATE TABLE IF NOT EXISTS confirmations (
     PRIMARY KEY (session_id, batch_idx),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id)
 );
+-- Per-session content baseline: the sha256 of every image's bytes the session
+-- was created against. Same-name replacements are detected by comparing the
+-- current bytes against these hashes (sizes alone would miss same-size swaps).
+CREATE TABLE IF NOT EXISTS session_baselines (
+    session_id  TEXT NOT NULL,
+    filename    TEXT NOT NULL,
+    sha256      TEXT NOT NULL,
+    PRIMARY KEY (session_id, filename),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+);
+-- Files this specific session has actually reported as bad (HTTP 422). Only
+-- these files may be replaced under the same name without a drift error; a
+-- replacement of any other image is rejected at batch-fetch time.
+CREATE TABLE IF NOT EXISTS session_bad_files (
+    session_id  TEXT NOT NULL,
+    filename    TEXT NOT NULL,
+    reported_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (session_id, filename),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+);
 """
 
 
@@ -125,6 +145,57 @@ class Store:
                 self._conn.execute("ROLLBACK")
                 raise
             return "ok", batch_idx + 1
+
+    def set_baselines(self, session_id: str, hashes: dict[str, str]) -> None:
+        """Persist the content baseline (filename -> sha256) for a session."""
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO session_baselines(session_id, filename, sha256)"
+                " VALUES (?, ?, ?)",
+                [(session_id, name, digest) for name, digest in hashes.items()],
+            )
+
+    def get_baselines(self, session_id: str) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT filename, sha256 FROM session_baselines WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+        return {row["filename"]: row["sha256"] for row in rows}
+
+    def update_baseline(self, session_id: str, filename: str, sha256: str) -> None:
+        """Re-base one file after an authorised same-name bad-image repair."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE session_baselines SET sha256 = ?"
+                " WHERE session_id = ? AND filename = ?",
+                (sha256, session_id, filename),
+            )
+
+    def update_manifest(self, session_id: str, manifest: str) -> None:
+        """Upgrade a pre-existing session to the filename-based manifest."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET manifest = ? WHERE session_id = ?",
+                (manifest, session_id),
+            )
+
+    def add_bad_file(self, session_id: str, filename: str) -> None:
+        """Record that this session reported ``filename`` as undecodable (422)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO session_bad_files(session_id, filename)"
+                " VALUES (?, ?)",
+                (session_id, filename),
+            )
+
+    def get_bad_files(self, session_id: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT filename FROM session_bad_files WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+        return {row["filename"] for row in rows}
 
     def close(self) -> None:
         with self._lock:

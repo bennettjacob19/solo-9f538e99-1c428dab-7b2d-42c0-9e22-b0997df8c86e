@@ -12,6 +12,12 @@ Scenarios exercised (the acceptance points from the spec):
   5. Corrupt image: HTTP 422 with the offending filename, no cursor advance,
      and the same batch succeeds after the file is repaired.
   6. /docs is served.
+  7. Repair-then-restart: a same-name replacement (different size) of a file
+     this session reported as bad keeps the original session id and cursor;
+     the rebuilt batch is byte-identical after the restart.
+  8. Unauthorised swap: replacing a never-reported image (same name and byte
+     size) makes the affected batch fail with 409 changed_images and holds
+     the cursor, while another session keeps fetching unaffected batches.
 
 The script provisions its own temp directories and starts/stops uvicorn
 itself, so it can also run against the container image by pointing
@@ -240,9 +246,140 @@ def main() -> None:
     finally:
         log2 = stop(proc)
 
-    print(f"\nALL SMOKE CHECKS PASSED (artifacts left in {work})")
+    # ------------------------------------------------------ repair + restart
+    print("[9] bad image replaced in place, then restart with the same DB")
+    work2 = Path(tempfile.mkdtemp(prefix="batch-repair-"))
+    image_dir2 = work2 / "samples"
+    db_path2 = work2 / "progress.db"
+    shutil.copytree(ROOT / "samples", image_dir2)
+    repair_bad = image_dir2 / "broken.jpg"
+    repair_bad.write_bytes(b"\xff\xd8\xff\xe0" + b"not-an-image" * 30)
+
+    proc = spawn_server(args.python, image_dir2, db_path2, args.port, build_delay=0.0)
+    repair_sig = None
+    repair_cursor = None
+    repair_sid = None
+    try:
+        rsess = httpx.post(f"{base}/sessions",
+                           json={"seed": 5, "batch_size": 2}).json()
+        repair_sid = rsess["session_id"]
+        while True:
+            rr = httpx.get(f"{base}/sessions/{repair_sid}/batches/next")
+            if rr.status_code == 422:
+                check(rr.json()["bad_images"] == ["broken.jpg"],
+                      "repair run: 422 names broken.jpg")
+                break
+            j = rr.json()
+            httpx.post(f"{base}/sessions/{repair_sid}/confirm",
+                       json={"batch_idx": j["batch_idx"]})
+        repair_cursor = httpx.get(
+            f"{base}/sessions/{repair_sid}"
+        ).json()["next_batch"]
+
+        from PIL import Image
+
+        # Same-name good image, deliberately a different byte size.
+        Image.new("RGB", (300, 300), (12, 34, 56)).save(repair_bad, format="PNG")
+        fixed = httpx.get(f"{base}/sessions/{repair_sid}/batches/next")
+        check(fixed.status_code == 200
+              and fixed.json()["batch_idx"] == repair_cursor,
+              "repaired batch delivered at the original cursor")
+        fb = fixed.json()
+        repair_sig = [
+            (i["filename"], i["sha256"], i["crop_left"], i["crop_top"],
+             hashlib.sha256(base64.b64decode(i["png_base64"])).hexdigest())
+            for i in fb["items"]
+        ]
+        check(httpx.get(f"{base}/sessions/{repair_sid}").json()["next_batch"]
+              == repair_cursor, "cursor still held until confirmation")
+    finally:
+        log3 = stop(proc)
+
+    proc = spawn_server(args.python, image_dir2, db_path2, args.port, build_delay=0.0)
+    try:
+        again_sess = httpx.post(f"{base}/sessions",
+                                json={"seed": 5, "batch_size": 2}).json()
+        check(again_sess["session_id"] == repair_sid,
+              "same session id after repair + restart")
+        check(again_sess["next_batch"] == repair_cursor,
+              "resume at the original unconfirmed batch")
+        again = httpx.get(f"{base}/sessions/{repair_sid}/batches/next").json()
+        check(again["batch_idx"] == repair_cursor, "same batch re-fetched")
+        again_sig = [
+            (i["filename"], i["sha256"], i["crop_left"], i["crop_top"],
+             hashlib.sha256(base64.b64decode(i["png_base64"])).hexdigest())
+            for i in again["items"]
+        ]
+        check(again_sig == repair_sig,
+              "order, crop boxes and decoded bytes identical after restart")
+    finally:
+        log4 = stop(proc)
+
+    # ----------------------------------------------- unauthorised good-image swap
+    print("[10] swap a never-reported image (same name + same size): 409, hold")
+    work3 = Path(tempfile.mkdtemp(prefix="batch-swap-"))
+    image_dir3 = work3 / "samples"
+    db_path3 = work3 / "progress.db"
+    shutil.copytree(ROOT / "samples", image_dir3)
+    proc = spawn_server(args.python, image_dir3, db_path3, args.port, build_delay=0.0)
+    try:
+        sa = httpx.post(f"{base}/sessions",
+                        json={"seed": 23, "batch_size": 3}).json()
+        sb = httpx.post(f"{base}/sessions",
+                        json={"seed": 77, "batch_size": 3}).json()
+        sid_a, sid_b = sa["session_id"], sb["session_id"]
+
+        # Locate the batch of session A that contains sample_05.png.
+        names = sorted(p.name for p in image_dir3.iterdir())
+        import random as _random
+
+        order = list(range(len(names)))
+        _random.Random(23).shuffle(order)
+        target_batch = order.index(names.index("sample_05.png")) // 3
+        for idx in range(target_batch):
+            httpx.get(f"{base}/sessions/{sid_a}/batches/next")
+            httpx.post(f"{base}/sessions/{sid_a}/confirm",
+                       json={"batch_idx": idx})
+
+        target = image_dir3 / "sample_05.png"
+        original = target.read_bytes()
+        from PIL import Image
+
+        buf = __import__("io").BytesIO()
+        Image.new("RGB", (352, 320), (9, 9, 9)).save(
+            buf, format="PNG", compress_level=6
+        )
+        payload = bytearray(buf.getvalue())
+        if len(payload) < len(original):
+            payload += b"\x00" * (len(original) - len(payload))
+        target.write_bytes(bytes(payload[: len(original)]))
+        check(target.stat().st_size == len(original),
+              "replacement keeps the exact same byte size")
+
+        ra = httpx.get(f"{base}/sessions/{sid_a}/batches/next")
+        check(ra.status_code == 409
+              and ra.json().get("changed_images") == ["sample_05.png"],
+              "affected session gets 409 naming the changed file")
+        check(httpx.get(f"{base}/sessions/{sid_a}").json()["next_batch"]
+              == target_batch, "progress held at the original batch")
+
+        rb = httpx.get(f"{base}/sessions/{sid_b}/batches/next")
+        check(rb.status_code == 200 and rb.json()["batch_idx"] == 0,
+              "other session keeps claiming unaffected batches")
+
+        target.write_bytes(original)
+        rr = httpx.get(f"{base}/sessions/{sid_a}/batches/next")
+        check(rr.status_code == 200 and rr.json()["batch_idx"] == target_batch,
+              "reverting restores the original batch")
+    finally:
+        log5 = stop(proc)
+
+    print(f"\nALL SMOKE CHECKS PASSED (artifacts in {work}, {work2}, {work3})")
     (work / "server1.log").write_text(log1)
     (work / "server2.log").write_text(log2)
+    (work2 / "repair-server1.log").write_text(log3)
+    (work2 / "repair-server2.log").write_text(log4)
+    (work3 / "swap-server.log").write_text(log5)
 
 
 if __name__ == "__main__":

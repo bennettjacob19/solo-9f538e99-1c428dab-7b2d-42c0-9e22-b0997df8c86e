@@ -26,7 +26,11 @@ from pydantic import BaseModel, Field
 
 from .batching import BadImageError
 from .db import Store
-from .prefetch import ManifestMismatchError, PrefetchManager
+from .prefetch import (
+    DatasetStructureError,
+    ImageChangedError,
+    PrefetchManager,
+)
 
 IMAGE_DIR = Path(os.environ.get("IMAGE_DIR", "/data/samples"))
 DB_PATH = Path(os.environ.get("DB_PATH", "/data/progress.db"))
@@ -82,16 +86,11 @@ async def lifespan(app: FastAPI):
     global manager
     store = Store(DB_PATH)
     manager = PrefetchManager(store, IMAGE_DIR, build_delay=BUILD_DELAY)
-    try:
-        manager.restore()
-    except ManifestMismatchError as exc:
-        # Refuse to start: rebuilding against a changed image set would
-        # silently break the byte-identical resume guarantee.
-        store.close()
-        raise RuntimeError(
-            f"{exc} — restore the original sample set or start with a fresh "
-            f"DB_PATH (database: {DB_PATH})"
-        ) from exc
+    # Restore never aborts startup: a session whose file set structurally
+    # changed is marked blocked and only errors when it is actually queried,
+    # while every other session (including same-name bad-image repairs and
+    # unchanged legacy databases) resumes normally.
+    manager.restore()
     yield
     manager.shutdown()
     store.close()
@@ -185,6 +184,31 @@ def next_batch(session_id: str) -> BatchOut:
                 "detail": "one or more images could not be decoded; fix the "
                 "files and retry this batch (no progress was consumed)",
                 "bad_images": exc.filenames,
+                "session_id": session_id,
+            },
+        )
+    except ImageChangedError as exc:
+        # Same-name swap of an image this session never reported as bad.
+        # The cursor is held at the original batch.
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "images were replaced under the same name without a "
+                "prior 422 report; only files this session reported as bad may "
+                "be replaced. Progress stays at the current batch.",
+                "changed_images": exc.changed,
+                "session_id": session_id,
+            },
+        )
+    except DatasetStructureError as exc:
+        # Files were added/removed/renamed: the batch plan no longer applies.
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "the dataset structure changed (files added, removed "
+                "or renamed); create a new session for the new dataset",
+                "added_images": exc.added,
+                "removed_images": exc.removed,
                 "session_id": session_id,
             },
         )

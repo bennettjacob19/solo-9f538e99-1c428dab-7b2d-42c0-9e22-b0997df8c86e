@@ -85,7 +85,7 @@ def test_restart_resumes_with_identical_bytes(env, client: TestClient):
     samples, db = env
     sess = _create(client, seed=123, batch_size=4)
     sid = sess["session_id"]
-    before = client.get(f"/sessions/{sid}/batches/next").json()
+    client.get(f"/sessions/{sid}/batches/next")
     client.post(f"/sessions/{sid}/confirm", json={"batch_idx": 0})
     pending = client.get(f"/sessions/{sid}/batches/next").json()
     assert pending["batch_idx"] == 1
@@ -162,3 +162,173 @@ def test_all_batches_confirmed_returns_409(client: TestClient):
             f"/sessions/{sid}/confirm", json={"batch_idx": idx}
         ).status_code == 200
     assert client.get(f"/sessions/{sid}/batches/next").status_code == 409
+
+
+def test_repaired_bad_image_restarts_with_original_session(env, client: TestClient):
+    samples, db = env
+    from PIL import Image
+
+    (samples / "broken.jpg").write_bytes(b"\xff\xd8\xff\xe0garbage" * 10)
+    sess = _create(client, seed=5, batch_size=2)
+    sid = sess["session_id"]
+    while True:
+        r = client.get(f"/sessions/{sid}/batches/next")
+        if r.status_code == 422:
+            assert r.json()["bad_images"] == ["broken.jpg"]
+            break
+        idx = r.json()["batch_idx"]
+        client.post(f"/sessions/{sid}/confirm", json={"batch_idx": idx})
+    cursor = client.get(f"/sessions/{sid}").json()["next_batch"]
+
+    # Replace the bad file under the same name (different byte size).
+    Image.new("RGB", (256, 256), (1, 2, 3)).save(
+        samples / "broken.jpg", format="PNG"
+    )
+    fixed = client.get(f"/sessions/{sid}/batches/next")
+    assert fixed.status_code == 200 and fixed.json()["batch_idx"] == cursor
+    sig = [
+        (i["filename"], i["sha256"], i["crop_left"], i["crop_top"])
+        for i in fixed.json()["items"]
+    ]
+
+    # Restart against the same SQLite file: no manifest failure, same session
+    # id, same cursor, byte-identical rebuilt batch.
+    client.__exit__(None, None, None)
+    import importlib
+
+    import app.main as main
+
+    importlib.reload(main)
+    with TestClient(main.app) as client2:
+        again_sess = client2.post(
+            "/sessions", json={"seed": 5, "batch_size": 2}
+        ).json()
+        assert again_sess["session_id"] == sid
+        assert again_sess["next_batch"] == cursor
+        again = client2.get(f"/sessions/{sid}/batches/next")
+        assert again.status_code == 200 and again.json()["batch_idx"] == cursor
+        again_sig = [
+            (i["filename"], i["sha256"], i["crop_left"], i["crop_top"])
+            for i in again.json()["items"]
+        ]
+        assert again_sig == sig
+        assert again.json()["batch_sha256"] == fixed.json()["batch_sha256"]
+
+
+def test_same_size_swap_of_good_image_returns_409_and_holds_cursor(
+    env, client: TestClient
+):
+    samples, _ = env
+    from app.batching import shuffled_order
+
+    sess = _create(client, seed=23, batch_size=3)
+    sid = sess["session_id"]
+    files = sorted(p.name for p in samples.iterdir())
+    order = shuffled_order(len(files), 23)
+    target_batch = order.index(files.index("sample_05.png")) // 3
+    for idx in range(target_batch):
+        client.get(f"/sessions/{sid}/batches/next")
+        client.post(f"/sessions/{sid}/confirm", json={"batch_idx": idx})
+
+    target = samples / "sample_05.png"
+    original = target.read_bytes()
+    from PIL import Image
+    import io
+    buf = io.BytesIO()
+    Image.new("RGB", (352, 320), (9, 9, 9)).save(buf, format="PNG", compress_level=6)
+    payload = bytearray(buf.getvalue())
+    if len(payload) < len(original):
+        payload += b"\x00" * (len(original) - len(payload))
+    target.write_bytes(bytes(payload[: len(original)]))
+    assert target.stat().st_size == len(original)  # same name AND same size
+
+    r = client.get(f"/sessions/{sid}/batches/next")
+    assert r.status_code == 409
+    body = r.json()
+    assert body["changed_images"] == ["sample_05.png"]
+    assert client.get(f"/sessions/{sid}").json()["next_batch"] == target_batch
+
+    # Revert: the original batch becomes fetchable again.
+    target.write_bytes(original)
+    ok = client.get(f"/sessions/{sid}/batches/next")
+    assert ok.status_code == 200 and ok.json()["batch_idx"] == target_batch
+
+
+def test_other_session_unaffected_by_swap(env, client: TestClient):
+    samples, _ = env
+    from app.batching import shuffled_order
+
+    # Session A will contain sample_05.png in an early batch; session B uses a
+    # different seed so that same batch index reads different files.
+    sess_a = _create(client, seed=23, batch_size=3)
+    sess_b = _create(client, seed=77, batch_size=3)
+    sid_a, sid_b = sess_a["session_id"], sess_b["session_id"]
+
+    files = sorted(p.name for p in samples.iterdir())
+    order_a = shuffled_order(len(files), 23)
+    target_batch = order_a.index(files.index("sample_05.png")) // 3
+    for idx in range(target_batch):
+        client.get(f"/sessions/{sid_a}/batches/next")
+        client.post(f"/sessions/{sid_a}/confirm", json={"batch_idx": idx})
+
+    target = samples / "sample_05.png"
+    original = target.read_bytes()
+    from PIL import Image
+
+    Image.new("RGB", (352, 320), (3, 3, 3)).save(target, format="PNG")
+    try:
+        # A is blocked at the affected batch...
+        r_a = client.get(f"/sessions/{sid_a}/batches/next")
+        assert r_a.status_code == 409
+        assert r_a.json()["changed_images"] == ["sample_05.png"]
+        # ...while B keeps claiming its own, unaffected batches.
+        r_b = client.get(f"/sessions/{sid_b}/batches/next")
+        assert r_b.status_code == 200 and r_b.json()["batch_idx"] == 0
+    finally:
+        target.write_bytes(original)
+
+
+def test_structural_change_blocks_session_but_not_startup(env):
+    samples, db = env
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient as TC
+
+    import app.main as main
+
+    def make_app() -> FastAPI:
+        # A fresh app with its own manager/store pair, avoiding the module
+        # global that survives importlib.reload across tests.
+        app = FastAPI(lifespan=_lifespan_factory(samples, db))
+        app.router.routes.extend(main.app.routes)
+        return app
+
+    with TC(make_app()) as client:
+        sid = _create(client, seed=4, batch_size=2)["session_id"]
+        client.get(f"/sessions/{sid}/batches/next")
+        client.post(f"/sessions/{sid}/confirm", json={"batch_idx": 0})
+
+    (samples / "sample_00.png").unlink()
+    # The app still starts; the error is deferred to fetch time.
+    with TC(make_app()) as client2:
+        assert client2.get("/health").status_code == 200
+        r = client2.get(f"/sessions/{sid}/batches/next")
+        assert r.status_code == 409
+        assert r.json()["removed_images"] == ["sample_00.png"]
+
+
+def _lifespan_factory(samples: Path, db: Path):
+    from contextlib import asynccontextmanager
+
+    from app.db import Store
+    from app.prefetch import PrefetchManager
+
+    @asynccontextmanager
+    async def lifespan(app):
+        import app.main as main
+
+        main.manager = PrefetchManager(Store(db), samples)
+        main.manager.restore()
+        yield
+        main.manager.shutdown()
+
+    return lifespan

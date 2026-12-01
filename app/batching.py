@@ -68,9 +68,52 @@ def list_image_files(image_dir: Path) -> list[Path]:
 
 
 def manifest_hex(image_dir: Path) -> str:
-    """Stable fingerprint of the sample set (names + sizes, sorted)."""
-    entries = [f"{p.name}:{p.stat().st_size}" for p in list_image_files(image_dir)]
-    return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
+    """Structural fingerprint of the sample set: sorted filenames only.
+
+    Deliberately excludes sizes and bytes. A same-name repair of a bad image
+    (which may change the file size) therefore leaves the manifest — and the
+    derived ``session_id`` — untouched. Content identity is tracked separately
+    via :func:`content_hashes`, so unauthorised pixel swaps are still caught.
+    """
+    names = [p.name for p in list_image_files(image_dir)]
+    return hashlib.sha256("\n".join(names).encode("utf-8")).hexdigest()
+
+
+def content_hashes(image_dir: Path) -> dict[str, str]:
+    """Map every image basename to the sha256 of its current bytes.
+
+    Hashing raw bytes (instead of decoded pixels) keeps this cheap and makes
+    the check sensitive to any on-disk change, including a replacement that
+    keeps the same filename and byte size.
+    """
+    digest = hashlib.sha256
+    return {
+        p.name: digest(p.read_bytes()).hexdigest()
+        for p in list_image_files(image_dir)
+    }
+
+
+def batch_file_names(
+    image_dir: Path,
+    *,
+    seed: int,
+    batch_size: int,
+    batch_idx: int,
+) -> list[str]:
+    """Filenames that belong to ``batch_idx`` under the deterministic plan.
+
+    Pure planning helper: no images are decoded, so it can be used to scope a
+    content-drift check to exactly the files the requested batch will read.
+    """
+    files = list_image_files(image_dir)
+    order = shuffled_order(len(files), seed)
+    spans = plan_batches(len(files), batch_size)
+    if not 0 <= batch_idx < len(spans):
+        raise IndexError(
+            f"batch_idx {batch_idx} out of range (0..{len(spans) - 1})"
+        )
+    start, end = spans[batch_idx]
+    return [files[file_idx].name for file_idx in order[start:end]]
 
 
 def shuffled_order(num_images: int, seed: int) -> list[int]:
@@ -144,7 +187,7 @@ def build_batch(
             with Image.open(path) as probe:
                 probe.load()
                 width, height = probe.size
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
+        except (UnidentifiedImageError, OSError, ValueError):
             bad.append(path.name)
             continue
         if width < CROP_SIZE or height < CROP_SIZE:
